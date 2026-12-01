@@ -108,17 +108,23 @@ def train_augment() -> v2.Compose:
 
 
 class NIHDataset(Dataset):
-    def __init__(self, frame: pd.DataFrame, labels: list[str], img_size: int, augment: bool = False):
+    def __init__(self, frame: pd.DataFrame, labels: list[str], img_size: int, augment: bool = False,
+                 return_weight: bool = False):
         self.df = frame.reset_index(drop=True)
         self.labels = labels
         self.size = img_size
         self.aug = train_augment() if augment else None
+        self.return_weight = return_weight
         self.y = torch.tensor(self.df[labels].to_numpy(dtype=np.float32))
         mcols = [f"m_{lab}" for lab in labels]
         if all(c in self.df.columns for c in mcols):  # mixed sources: per-row label masks (data/mixed.py)
             self.mask = torch.tensor(self.df[mcols].to_numpy(dtype=np.float32))
         else:
             self.mask = torch.ones_like(self.y)
+        if "weight" in self.df.columns:
+            self.weight = torch.tensor(self.df["weight"].to_numpy(dtype=np.float32))
+        else:
+            self.weight = torch.ones(len(self.df), dtype=torch.float32)
 
     def __len__(self) -> int:
         return len(self.df)
@@ -129,4 +135,6 @@ class NIHDataset(Dataset):
         t, _ = letterbox(arr, self.size)
         if self.aug is not None:
             t = self.aug(t).clamp(0, 1)
+        if self.return_weight:
+            return normalize(t), self.y[i], self.mask[i], self.weight[i], i
         return normalize(t), self.y[i], self.mask[i], i

@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from radio.calibrate.conformal import LabelThreshold, fit_thresholds, thresholds_from_json, thresholds_to_json
-from radio.calibrate.temperature import apply_temperature, fit_temperatures
+from radio.calibrate.temperature import apply_temperature, fit_platt, fit_temperatures
 from radio.models.classifier import ClassifierConfig, CXRClassifier, build_classifier
 from radio.qc.ood import MahalanobisOOD
 
@@ -30,14 +30,19 @@ def _sha256(path: Path) -> str:
 
 
 def build_bundle(run_dir: str | Path, *, alpha_fn: float = 0.05, alpha_fp: float = 0.05, min_positives: int = 30,
-                 min_negatives: int = 100, ood_quantile: float = 0.995) -> Path:
+                 min_negatives: int = 100, ood_quantile: float = 0.995, fit_bias: bool = False,
+                 min_present_prob: float = 0.0, min_ppv: float = 0.0) -> Path:
     run = Path(run_dir)
     val = np.load(run / "preds_val.npz", allow_pickle=True)
     labels = [str(x) for x in val["labels"]]
-    temps = fit_temperatures(val["logits"], val["y"], val["mask"])
-    probs = apply_temperature(val["logits"], temps)
+    if fit_bias:
+        temps, biases = fit_platt(val["logits"], val["y"], val["mask"])
+    else:
+        temps, biases = fit_temperatures(val["logits"], val["y"], val["mask"]), None
+    probs = apply_temperature(val["logits"], temps, biases=biases)
     ths = fit_thresholds(probs, val["y"], val["mask"], labels, temps, alpha_fn=alpha_fn, alpha_fp=alpha_fp,
-                         min_positives=min_positives, min_negatives=min_negatives)
+                         min_positives=min_positives, min_negatives=min_negatives, biases=biases,
+                         min_present_prob=min_present_prob, min_ppv=min_ppv)
     tr = np.load(run / "feats_train.npz")
     ood = MahalanobisOOD.fit(tr["feats"], val["feats"], quantile=ood_quantile)
 
@@ -84,7 +89,8 @@ class ModelBundle:
         p = Path(path)
         cfgd = json.loads((p / "model_config.json").read_text())
         cfg = ClassifierConfig(encoder=cfgd["encoder"], pretrained=False, img_size=cfgd["img_size"],
-                               labels=tuple(cfgd["labels"]), dropout=cfgd.get("dropout", 0.1))
+                               labels=tuple(cfgd["labels"]), dropout=cfgd.get("dropout", 0.1),
+                               pool=cfgd.get("pool", "mean"))
         model = build_classifier(cfg)
         model.load_state_dict(torch.load(p / "model.pt", map_location="cpu"))
         model.to(device).eval()

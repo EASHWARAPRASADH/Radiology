@@ -54,20 +54,48 @@ class DetectorConfig:
 def build_detector(cfg: DetectorConfig) -> torch.nn.Module:
     """``pretrained_backbone`` pulls torchvision ImageNet ResNet-50 weights (registry verdict CONDITIONAL)."""
     from torchvision.models import ResNet50_Weights
-    from torchvision.models.detection import fasterrcnn_resnet50_fpn_v2
-
-    if cfg.arch != "fasterrcnn_resnet50_fpn_v2":
-        raise ValueError(f"unsupported detector arch {cfg.arch}")
-    return fasterrcnn_resnet50_fpn_v2(
-        weights=None,
-        weights_backbone=ResNet50_Weights.IMAGENET1K_V2 if cfg.pretrained_backbone else None,
-        num_classes=len(cfg.concepts) + 1,
-        trainable_backbone_layers=cfg.trainable_backbone_layers,
-        min_size=cfg.min_size,
-        max_size=cfg.max_size,
-        box_score_thresh=cfg.score_thresh,
-        box_detections_per_img=cfg.detections_per_img,
+    from torchvision.models.detection import (
+        fasterrcnn_resnet50_fpn_v2,
+        fcos_resnet50_fpn,
+        retinanet_resnet50_fpn_v2,
     )
+
+    wb = ResNet50_Weights.IMAGENET1K_V2 if cfg.pretrained_backbone else None
+    n_cls = len(cfg.concepts) + 1
+    if cfg.arch == "fasterrcnn_resnet50_fpn_v2":
+        return fasterrcnn_resnet50_fpn_v2(
+            weights=None,
+            weights_backbone=wb,
+            num_classes=n_cls,
+            trainable_backbone_layers=cfg.trainable_backbone_layers,
+            min_size=cfg.min_size,
+            max_size=cfg.max_size,
+            box_score_thresh=cfg.score_thresh,
+            box_detections_per_img=cfg.detections_per_img,
+        )
+    if cfg.arch == "retinanet_resnet50_fpn_v2":
+        return retinanet_resnet50_fpn_v2(
+            weights=None,
+            weights_backbone=wb,
+            num_classes=n_cls,
+            trainable_backbone_layers=cfg.trainable_backbone_layers,
+            min_size=cfg.min_size,
+            max_size=cfg.max_size,
+            score_thresh=cfg.score_thresh,
+            detections_per_img=cfg.detections_per_img,
+        )
+    if cfg.arch == "fcos_resnet50_fpn":
+        return fcos_resnet50_fpn(
+            weights=None,
+            weights_backbone=wb,
+            num_classes=n_cls,
+            trainable_backbone_layers=cfg.trainable_backbone_layers,
+            min_size=cfg.min_size,
+            max_size=cfg.max_size,
+            score_thresh=cfg.score_thresh,
+            detections_per_img=cfg.detections_per_img,
+        )
+    raise ValueError(f"unsupported detector arch {cfg.arch}")
 
 
 # Backwards-compatible helper used in Phase 1 docs/tests.
@@ -125,6 +153,57 @@ class DetectorBundle:
 
     def validated_concepts(self) -> set[str]:
         return {c for c, o in self.operating_points.items() if o.validated}
+
+
+class EnsembleDetector:
+    """Fuses multiple DetectorBundle instances via Weighted Boxes Fusion (WBF)."""
+
+    def __init__(self, bundles: list[DetectorBundle], *, weights: list[float] | None = None,
+                 iou_thr: float = 0.55, operating_points_path: str | Path | None = None):
+        if not bundles:
+            raise ValueError("EnsembleDetector requires at least one DetectorBundle")
+        self.bundles = bundles
+        self.weights = weights
+        self.iou_thr = iou_thr
+        self.concepts = bundles[0].concepts
+        if operating_points_path is not None:
+            ops = json.loads(Path(operating_points_path).read_text())
+            self.operating_points = {o["concept"]: ClassOperatingPoint(**o) for o in ops}
+        else:
+            self.operating_points = bundles[0].operating_points
+        self.model_id = "radio-cxr-detector-wbf"
+        self.version = "+".join(b.version for b in bundles)
+        self.research_only = any(b.research_only for b in bundles)
+
+    def detect(self, image: np.ndarray) -> list[Detection]:
+        from radio.eval.wbf import fuse_detections
+
+        per_model = [b.detect(image) for b in self.bundles]
+        return fuse_detections(per_model, weights=self.weights, iou_thr=self.iou_thr)
+
+    def validated_concepts(self) -> set[str]:
+        return {c for c, o in self.operating_points.items() if o.validated}
+
+
+def load_detector(path: str | Path, device: torch.device | str = "cpu") -> DetectorBundle | EnsembleDetector:
+    """Load a single DetectorBundle, a WBF ensemble directory (ensemble.json), or comma-separated bundle paths."""
+    s = str(path)
+    if "," in s:
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+        return EnsembleDetector([DetectorBundle(p, device=device) for p in parts])
+    p = Path(path)
+    ens = p / "ensemble.json"
+    if ens.exists():
+        meta = json.loads(ens.read_text())
+        bundles = [DetectorBundle(b, device=device) for b in meta["bundles"]]
+        op_path = p / "operating_points.json"
+        return EnsembleDetector(
+            bundles,
+            weights=meta.get("weights"),
+            iou_thr=float(meta.get("iou_thr", 0.55)),
+            operating_points_path=op_path if op_path.exists() else None,
+        )
+    return DetectorBundle(p, device=device)
 
 
 def write_detector_bundle(out: Path, model_state: dict, cfg: DetectorConfig, ops: list[ClassOperatingPoint],

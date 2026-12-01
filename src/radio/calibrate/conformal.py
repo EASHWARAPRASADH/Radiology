@@ -39,6 +39,7 @@ class LabelThreshold:
     validated: bool
     alpha_fn: float
     alpha_fp: float
+    bias: float = 0.0
 
 
 def _lower_quantile(scores: np.ndarray, alpha: float) -> float:
@@ -70,6 +71,9 @@ def fit_thresholds(
     alpha_fp: float = 0.05,
     min_positives: int = 30,
     min_negatives: int = 100,
+    biases: np.ndarray | None = None,
+    min_present_prob: float = 0.0,
+    min_ppv: float = 0.0,
 ) -> list[LabelThreshold]:
     out = []
     for j, lab in enumerate(labels):
@@ -80,14 +84,27 @@ def fit_thresholds(
         if validated:
             t_abs = _lower_quantile(pos, alpha_fn)
             t_pre = _upper_quantile(neg, alpha_fp)
+            if min_present_prob > 0:
+                t_pre = max(t_pre, min_present_prob)
+            if min_ppv > 0:
+                # Raise t_present until empirical PPV among p >= t meets min_ppv (if reachable).
+                cand = np.unique(pj[pj >= t_pre])
+                reached = None
+                for t in cand:
+                    sel = pj >= t
+                    if sel.sum() >= 3 and yj[sel].mean() >= min_ppv:
+                        reached = float(t)
+                        break
+                t_pre = reached if reached is not None else 1.0 + 1e-9
             if t_abs > t_pre:
                 mid = (t_abs + t_pre) / 2
                 t_abs = t_pre = mid
             t_pre = min(t_pre, 1.0 + 1e-9)
         else:
             t_abs, t_pre = 0.0, 1.0 + 1e-9
+        b_val = float(biases[j]) if biases is not None else 0.0
         out.append(LabelThreshold(lab, float(temps[j]), float(t_abs), float(t_pre), int(len(pos)), int(len(neg)),
-                                  bool(validated), alpha_fn, alpha_fp))
+                                  bool(validated), alpha_fn, alpha_fp, bias=b_val))
     return out
 
 

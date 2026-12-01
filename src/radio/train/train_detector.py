@@ -41,6 +41,7 @@ class DetTrainConfig:
     dataset_ids: list[str] = field(default_factory=lambda: ["chestx_det"])
     val_frac: float = 0.15
     max_train_images: int | None = None
+    arch: str = "fasterrcnn_resnet50_fpn_v2"
     min_size: int = 512
     pretrained_backbone: bool = True
     trainable_backbone_layers: int = 3
@@ -146,7 +147,7 @@ def train_detector(cfg: DetTrainConfig) -> Path:
         train = train[: cfg.max_train_images]
     print(f"[data] train={len(train)} val={len(val)} test={len(test)} device={device}", flush=True)
 
-    dcfg = DetectorConfig(concepts=tuple(DET_CONCEPTS), pretrained_backbone=cfg.pretrained_backbone,
+    dcfg = DetectorConfig(concepts=tuple(DET_CONCEPTS), arch=cfg.arch, pretrained_backbone=cfg.pretrained_backbone,
                           min_size=cfg.min_size, max_size=cfg.min_size,
                           trainable_backbone_layers=cfg.trainable_backbone_layers)
     model = build_detector(dcfg).to(device)

@@ -49,7 +49,8 @@ def pointing_game(bundle: ModelBundle, records: list[DetRecord], exclude: set[st
         x, lb = prepare(img, bundle.config.img_size)
         logits, _, maps = model.forward_with_maps(x[None].to(device))
         temps = np.array([t.temperature for t in bundle.thresholds])
-        probs.append(1 / (1 + np.exp(-logits[0].float().cpu().numpy() / temps)))
+        biases = np.array([getattr(t, "bias", 0.0) for t in bundle.thresholds])
+        probs.append(1 / (1 + np.exp(-(logits[0].float().cpu().numpy() / temps + biases))))
         targets.append(np.array([float(c in r.image_labels) for c in labels]))
         up = F.interpolate(maps.float().cpu(), size=(lb.size, lb.size), mode="bilinear", align_corners=False)[0]
         h_in, w_in = round(h * lb.scale), round(w * lb.scale)

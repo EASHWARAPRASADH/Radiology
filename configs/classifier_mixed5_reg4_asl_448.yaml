@@ -1,0 +1,43 @@
+# R&D upgraded 448-px classifier:
+# - DINOv2 ViT-S/14 with 4 registers (eliminates high-norm border artifact tokens, Risk R27)
+# - [CLS, mean, LSE] spatial pooling (preserves small focal lesions like nodules/pneumothorax)
+# - Asymmetric Loss (ASL) for imbalanced multi-label CXR + 4x weighting on radiologist labels
+# - Patient-balanced NIH sampling (max 2 scans/patient across batches 1-5) + EMA weights
+run_name: mixed5_reg4_asl_448
+purpose: research
+data:
+  dataset_ids: [nih_cxr14, chestx_det]
+  csv: data/nih/Data_Entry_2017.csv
+  images: data/nih/images
+  split_dir: data/nih
+  max_images: null
+  val_frac: 0.25
+  chestx_det_root: data/chestx_det
+  chestx_det_matches: data/chestx_det/nih_matches.json
+  chestx_det_val_frac: 0.2
+  calibration_policy: radiologist_where_available
+model:
+  encoder: vit_small_patch14_reg4_dinov2.lvd142m
+  pretrained: true
+  img_size: 448
+  dropout: 0.1
+  pool: cls_mean_lse
+optim:
+  epochs: 5
+  batch_size: 16
+  lr_head: 5.0e-4
+  lr_encoder: 1.5e-5
+  weight_decay: 0.05
+  warmup_frac: 0.1
+  loss: asl
+  asl_gamma_neg: 3.0
+  asl_gamma_pos: 0.0
+  asl_clip: 0.05
+  chestx_det_weight: 4.0
+  max_images_per_patient: 2
+  ema_decay: 0.995
+  num_workers: 6
+  amp: true
+  device: auto
+  seed: 0
+  max_ood_train_feats: 3000

@@ -57,16 +57,19 @@ def train(config: Path, set_: list[str] = typer.Option([], "--set", help="Overri
 
 @app.command()
 def calibrate(run_dir: Path, alpha_fn: float = 0.05, alpha_fp: float = 0.05, min_positives: int = 30,
-              min_negatives: int = 100, ood_quantile: float = 0.995):
+              min_negatives: int = 100, ood_quantile: float = 0.995, fit_bias: bool = False,
+              min_present_prob: float = 0.0, min_ppv: float = 0.0):
     """Fit temperatures, conformal thresholds and the OOD gate on the validation split -> run_dir/bundle."""
     from radio.pipeline.bundle import build_bundle
 
     out = build_bundle(run_dir, alpha_fn=alpha_fn, alpha_fp=alpha_fp, min_positives=min_positives,
-                       min_negatives=min_negatives, ood_quantile=ood_quantile)
+                       min_negatives=min_negatives, ood_quantile=ood_quantile, fit_bias=fit_bias,
+                       min_present_prob=min_present_prob, min_ppv=min_ppv)
     cal = json.loads((out / "calibration.json").read_text())
     for t in cal["thresholds"]:
         flag = "validated" if t["validated"] else "NOT VALIDATED -> not_assessed"
-        typer.echo(f"{t['label']:<20} T={t['temperature']:.2f} absent<{t['t_absent']:.3f} "
+        b_s = f" b={t.get('bias', 0.0):+.2f}" if t.get("bias", 0.0) else ""
+        typer.echo(f"{t['label']:<20} T={t['temperature']:.2f}{b_s} absent<{t['t_absent']:.3f} "
                    f"present>={min(t['t_present'], 1):.3f} pos={t['n_pos']:<4} {flag}")
     typer.echo(out)
 
@@ -84,8 +87,10 @@ def evaluate(run_dir: Path, split: str = "test", n_boot: int = 200):
     cal = json.loads((run_dir / "bundle" / "calibration.json").read_text())
     ths = thresholds_from_json(cal["thresholds"])
     temps = np.array([t.temperature for t in ths])
+    biases = np.array([getattr(t, "bias", 0.0) for t in ths])
     labels = [str(x) for x in p["labels"]]
-    res = ev(apply_temperature(p["logits"], temps), p["y"], p["mask"], labels, p["patient_id"], ths, n_boot=n_boot)
+    res = ev(apply_temperature(p["logits"], temps, biases=biases), p["y"], p["mask"], labels, p["patient_id"], ths,
+             n_boot=n_boot)
     (run_dir / f"eval_{split}.json").write_text(json.dumps(res, indent=2))
     typer.echo(f"{'label':<20}{'n_pos':>6}{'AUROC':>8}{'95% CI':>17}{'AUPRC':>8}{'ECE':>7}{'defer':>7}{'sens*':>7}")
     for lab in labels:
@@ -222,9 +227,9 @@ def report_eval(bundle: Path, detector: Path = typer.Option(None), det_root: Pat
     recs = recs[:limit]
     det = None
     if detector:
-        from radio.models.detector import DetectorBundle
+        from radio.models.detector import load_detector
 
-        det = DetectorBundle(detector)
+        det = load_detector(detector)
     pipe = AnalysisPipeline(ModelBundle.load(bundle), detector=det)
     out.mkdir(parents=True, exist_ok=True)
     results_dir = out / "results"
@@ -307,9 +312,9 @@ def infer(bundle: Path, image: Path, indication: str = typer.Option(None), view_
 
     det = None
     if detector:
-        from radio.models.detector import DetectorBundle
+        from radio.models.detector import load_detector
 
-        det = DetectorBundle(detector)
+        det = load_detector(detector)
     priors = []
     if prior:
         from radio.report.comparison import PriorNotVerifiable, prior_from_result

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 import yaml
 from sklearn.metrics import roc_auc_score
@@ -34,6 +35,7 @@ class DataCfg:
     images: str = "data/nih/images"
     split_dir: str | None = "data/nih"
     max_images: int | None = None
+    max_nih_train: int | None = None
     val_frac: float = 0.1
     test_frac: float = 0.2
     # Optional radiologist-labelled ChestX-Det train images mixed in (data/mixed.py)
@@ -49,6 +51,7 @@ class ModelCfg:
     pretrained: bool = True
     img_size: int = 448
     dropout: float = 0.1
+    pool: str = "mean"
 
 
 @dataclass
@@ -60,6 +63,13 @@ class OptimCfg:
     weight_decay: float = 0.05
     warmup_frac: float = 0.05
     loss: str = "bce"  # bce | asl
+    asl_gamma_neg: float = 3.0
+    asl_gamma_pos: float = 0.0
+    asl_clip: float = 0.05
+    chestx_det_weight: float = 1.0
+    max_images_per_patient: int | None = None
+    ema_decay: float = 0.0
+    init_from: str | None = None
     num_workers: int = 4
     amp: bool = True
     device: str = "auto"
@@ -104,11 +114,13 @@ def _seed(s: int) -> None:
     torch.manual_seed(s)
 
 
-def _mean_auroc(y: np.ndarray, p: np.ndarray) -> float:
+def _mean_auroc(y: np.ndarray, p: np.ndarray, mask: np.ndarray | None = None) -> float:
     vals = []
     for j in range(y.shape[1]):
-        if 0 < y[:, j].sum() < len(y):
-            vals.append(roc_auc_score(y[:, j], p[:, j]))
+        m = mask[:, j] > 0 if mask is not None else slice(None)
+        yj, pj = y[m, j], p[m, j]
+        if 0 < yj.sum() < len(yj):
+            vals.append(roc_auc_score(yj, pj))
     return float(np.mean(vals)) if vals else float("nan")
 
 
@@ -170,6 +182,26 @@ def train(cfg: TrainConfig) -> Path:
                             val_frac=cfg.data.chestx_det_val_frac, calibration_policy=cfg.data.calibration_policy)
         print(f"[data] mixed: {splits.info}")
         print(f"[data] calibration positives: {positives_per_concept(splits.val, splits.labels)}")
+
+    o = cfg.optim
+    train_df = splits.train.copy()
+    if o.max_images_per_patient and "source" in train_df.columns:
+        nih_part = train_df[train_df["source"] == "nih"].sample(frac=1.0, random_state=o.seed)
+        nih_part = nih_part.groupby("patient_id", group_keys=False).head(o.max_images_per_patient)
+        other_part = train_df[train_df["source"] != "nih"]
+        if cfg.data.max_nih_train and len(nih_part) > cfg.data.max_nih_train:
+            nih_part = nih_part.iloc[: cfg.data.max_nih_train]
+        train_df = pd.concat([nih_part, other_part], ignore_index=True)
+    elif o.max_images_per_patient:
+        train_df = train_df.sample(frac=1.0, random_state=o.seed).groupby("patient_id", group_keys=False).head(
+            o.max_images_per_patient
+        )
+    if "source" in train_df.columns and o.chestx_det_weight != 1.0:
+        train_df["weight"] = np.where(train_df["source"] == "chestx_det", o.chestx_det_weight, 1.0)
+    else:
+        train_df["weight"] = 1.0
+    splits.train = train_df.reset_index(drop=True)
+
     labels = splits.labels
     print(f"[data] train={len(splits.train)} val={len(splits.val)} test={len(splits.test)} "
           f"patients(train)={splits.train.patient_id.nunique()} device={device}")
@@ -177,13 +209,15 @@ def train(cfg: TrainConfig) -> Path:
     assert not (set(splits.train.patient_id) & set(splits.val.patient_id)), "patient leakage train/val"
 
     mcfg = ClassifierConfig(encoder=cfg.model.encoder, pretrained=cfg.model.pretrained, img_size=cfg.model.img_size,
-                            labels=tuple(labels), dropout=cfg.model.dropout)
+                            labels=tuple(labels), dropout=cfg.model.dropout, pool=cfg.model.pool)
     model = build_classifier(mcfg).to(device)
+    if o.init_from:
+        model.load_state_dict(torch.load(o.init_from, map_location=device))
+        print(f"[init] loaded weights from {o.init_from}")
 
-    o = cfg.optim
     dl_kw = dict(batch_size=o.batch_size, num_workers=o.num_workers, persistent_workers=o.num_workers > 0)
-    tr = DataLoader(NIHDataset(splits.train, labels, mcfg.img_size, augment=True), shuffle=True, drop_last=True,
-                    **dl_kw)
+    tr = DataLoader(NIHDataset(splits.train, labels, mcfg.img_size, augment=True, return_weight=True),
+                    shuffle=True, drop_last=True, **dl_kw)
     va = DataLoader(NIHDataset(splits.val, labels, mcfg.img_size), shuffle=False, **dl_kw)
     te = DataLoader(NIHDataset(splits.test, labels, mcfg.img_size), shuffle=False, **dl_kw)
 
@@ -197,30 +231,45 @@ def train(cfg: TrainConfig) -> Path:
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm)))
     )
-    loss_fn = masked_asl if o.loss == "asl" else masked_bce
     amp = o.amp and device.type != "cpu"
+    ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()} if o.ema_decay > 0 else None
 
     history, best = [], -1.0
     step = 0
     for epoch in range(o.epochs):
         model.train()
         t0, run_loss = time.time(), 0.0
-        for x, y, m, _ in tr:
-            x, y, m = x.to(device, non_blocking=True), y.to(device), m.to(device)
+        for x, y, m, w, _ in tr:
+            x, y, m, w = x.to(device, non_blocking=True), y.to(device), m.to(device), w.to(device)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
                 logits, _ = model(x)
-            loss = loss_fn(logits.float(), y, m)
+            if o.loss == "asl":
+                loss = masked_asl(logits.float(), y, m, gamma_neg=o.asl_gamma_neg, gamma_pos=o.asl_gamma_pos,
+                                  clip=o.asl_clip, sample_weight=w)
+            else:
+                loss = masked_bce(logits.float(), y, m, sample_weight=w)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
+            if ema_state is not None:
+                with torch.no_grad():
+                    cur = model.state_dict()
+                    for k, v in ema_state.items():
+                        if v.is_floating_point():
+                            v.mul_(o.ema_decay).add_(cur[k].detach(), alpha=1.0 - o.ema_decay)
+                        else:
+                            v.copy_(cur[k])
             run_loss += loss.item()
             step += 1
             if step % 20 == 0:
                 print(f"  epoch {epoch} step {step}/{total} loss {loss.item():.4f}", flush=True)
+        if ema_state is not None:
+            raw_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            model.load_state_dict(ema_state)
         pv = predict(model, va, device, amp)
-        auroc = _mean_auroc(pv["y"], 1 / (1 + np.exp(-pv["logits"])))
+        auroc = _mean_auroc(pv["y"], 1 / (1 + np.exp(-pv["logits"])), mask=pv["mask"])
         rec = {"epoch": epoch, "train_loss": run_loss / max(1, len(tr)), "val_mean_auroc": auroc,
                "seconds": round(time.time() - t0, 1)}
         history.append(rec)
@@ -228,6 +277,8 @@ def train(cfg: TrainConfig) -> Path:
         if not np.isnan(auroc) and auroc > best or best < 0:
             best = auroc
             torch.save(model.state_dict(), out / "model.pt")
+        if ema_state is not None:
+            model.load_state_dict(raw_state)
 
     model.load_state_dict(torch.load(out / "model.pt", map_location=device))
     (out / "model_config.json").write_text(json.dumps(mcfg.to_dict(), indent=2))

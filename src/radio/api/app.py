@@ -69,9 +69,9 @@ def create_app(bundle_dir: str | Path | None, storage_dir: str | Path = "runs/ap
     audit = AuditLog(Path(storage_dir) / "audit.jsonl")
     detector = None
     if detector_dir:
-        from radio.models.detector import DetectorBundle
+        from radio.models.detector import load_detector
 
-        detector = DetectorBundle(detector_dir, device=device)
+        detector = load_detector(detector_dir, device=device)
     pipeline = AnalysisPipeline(bundle, device=device, audit=audit, detector=detector) if bundle else None
     app = FastAPI(title="Radio CXR AI (research prototype)", version="0.1.0",
                   description="AI-generated drafts for radiologist review. Not a medical device.")
